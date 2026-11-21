@@ -1525,10 +1525,31 @@ static void resolve_bottle(const Config *cfg, char *out, size_t out_len) {
     if (count > 0) snprintf(out, out_len, "%s", prefixes[0]);
 }
 
+/* NotProton games run under the native macOS Steam client, which writes the same
+ * streaming_log.txt format as Windows Steam. When NotProton is installed, the native
+ * Steam folder is treated as one more place to read Steam activity from. */
+static bool native_steam_root(char *out, size_t out_len) {
+    char runners[PATH_MAX];
+    if (!notproton_runners_dir(runners, sizeof(runners))) return false;
+    if (snprintf(out, out_len, "%s/Library/Application Support/Steam", home_dir()) >= (int)out_len) return false;
+    return is_directory(out);
+}
+
+static int append_native_steam_root(char paths[][PATH_MAX], int count, int max_paths) {
+    char root[PATH_MAX];
+    if (count >= max_paths || !native_steam_root(root, sizeof(root))) return count;
+    snprintf(paths[count], PATH_MAX, "%s", root);
+    return count + 1;
+}
+
 static bool steam_root_for_prefix(const char *prefix, char *out, size_t out_len) {
     if (!prefix || !*prefix || !out || out_len == 0) return false;
 
     char candidate[PATH_MAX];
+    if (native_steam_root(candidate, sizeof(candidate)) && strcmp(prefix, candidate) == 0) {
+        snprintf(out, out_len, "%s", candidate);
+        return true;
+    }
     snprintf(candidate, sizeof(candidate), "%s/drive_c/Program Files (x86)/Steam", prefix);
     if (is_directory(candidate)) {
         snprintf(out, out_len, "%s", candidate);
@@ -1709,6 +1730,18 @@ static bool steam_app_manifest_value(const char *steam_root, const char *appid,
     char steamapps[PATH_MAX];
     snprintf(steamapps, sizeof(steamapps), "%s/steamapps", steam_root);
     if (steam_manifest_value(steamapps, appid, key, out, out_len)) return true;
+
+    /* Native macOS Steam (NotProton): search every library in libraryfolders.vdf. */
+    if (!strstr(steam_root, "/drive_c/")) {
+        char roots[MAX_TRACKED_BOTTLES][PATH_MAX];
+        int n = steam_library_roots(roots, MAX_TRACKED_BOTTLES);
+        for (int i = 0; i < n; i++) {
+            char dir[PATH_MAX];
+            if (snprintf(dir, sizeof(dir), "%s/steamapps", roots[i]) >= (int)sizeof(dir)) continue;
+            if (steam_manifest_value(dir, appid, key, out, out_len)) return true;
+        }
+        return false;
+    }
 
     /* The game may live in an additional Steam library folder. */
     char prefix[PATH_MAX];
@@ -1990,7 +2023,6 @@ static int print_steam_activity_for_prefixes(char prefixes[][PATH_MAX], int pref
     bool saw_any_log = false;
     int active_total = 0;
     for (int i = 0; i < prefix_count; i++) {
-        if (is_steam_compat_prefix(prefixes[i])) continue; /* NotProton: no Windows Steam logs */
         SteamLogState *ls = log_state_for_prefix(prefixes[i]);
         SteamActivityCounter *games;
         int *game_count_ptr;
@@ -2041,6 +2073,7 @@ static int print_steam_activity_for_prefixes(char prefixes[][PATH_MAX], int pref
 static int steam_activity_command(const Config *cfg) {
     char prefixes[MAX_TRACKED_BOTTLES][PATH_MAX];
     int prefix_count = discover_wine_prefixes(cfg, prefixes, MAX_TRACKED_BOTTLES);
+    prefix_count = append_native_steam_root(prefixes, prefix_count, MAX_TRACKED_BOTTLES);
     printf("WineCord Steam activity detector\n");
     print_steam_activity_for_prefixes(prefixes, prefix_count);
     return 0;
@@ -2115,6 +2148,7 @@ static bool find_active_steam_game(const Config *cfg, SteamActivity *out) {
 
     char prefixes[MAX_TRACKED_BOTTLES][PATH_MAX];
     int prefix_count = discover_wine_prefixes(cfg, prefixes, MAX_TRACKED_BOTTLES);
+    prefix_count = append_native_steam_root(prefixes, prefix_count, MAX_TRACKED_BOTTLES);
     for (int i = 0; i < prefix_count; i++) {
         SteamLogState *ls = log_state_for_prefix(prefixes[i]);
         SteamActivityCounter *games;
