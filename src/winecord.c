@@ -2194,13 +2194,152 @@ static bool find_active_steam_game(const Config *cfg, SteamActivity *out) {
     return false;
 }
 
-static int open_fallback_discord(void) {
+/* ── Discord game database ─────────────────────────────────────────────────
+ * Discord publishes the games it recognises, each with its own application id and
+ * the Steam AppID it was sold under. When a Steam game is in that list, presence is
+ * opened with the game's own application id so Discord shows its official name
+ * and icon. The ~13 MB list is reduced to a small "steamid discordid" cache. */
+#define WINECORD_DETECTABLE_URL "https://discord.com/api/v10/applications/detectable"
+#define WINECORD_DETECTABLE_MAX_AGE (7L * 24 * 3600)
+#define WINECORD_DETECTABLE_RETRY (3600L)
+
+static void discord_ids_cache_path(const Config *cfg, char *out, size_t out_len) {
+    snprintf(out, out_len, "%s/steam-discord-ids.txt", cfg->app_dir);
+}
+
+static bool all_digits(const char *s) {
+    if (!s || !*s) return false;
+    for (; *s; s++) if (!isdigit((unsigned char)*s)) return false;
+    return true;
+}
+
+/* Reads "<digits>" following the first `"id": "` at or after `from` (and before `limit`). */
+static bool read_json_id_after(const char *from, const char *limit, char *out, size_t out_len) {
+    const char *key = "\"id\": \"";
+    const char *p = strstr(from, key);
+    if (!p || p >= limit) return false;
+    p += strlen(key);
+    size_t n = 0;
+    while (isdigit((unsigned char)*p) && n + 1 < out_len) out[n++] = *p++;
+    out[n] = '\0';
+    return n > 0 && *p == '"';
+}
+
+/* Builds the compact cache from Discord's detectable-applications JSON. */
+static bool build_discord_ids_cache(const char *json_path, const char *cache_path) {
+    FILE *in = fopen(json_path, "rb");
+    if (!in) return false;
+    fseek(in, 0, SEEK_END);
+    long size = ftell(in);
+    fseek(in, 0, SEEK_SET);
+    if (size <= 0 || size > 64L * 1024 * 1024) { fclose(in); return false; }
+    char *buf = malloc((size_t)size + 1);
+    if (!buf) { fclose(in); return false; }
+    size_t got = fread(buf, 1, (size_t)size, in);
+    fclose(in);
+    buf[got] = '\0';
+
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", cache_path);
+    FILE *out = fopen(tmp, "w");
+    if (!out) { free(buf); return false; }
+
+    const char *marker = "\"distributor\": \"steam\", \"id\": \"";
+    size_t entries = 0;
+    const char *cur = buf;
+    const char *obj_start = buf;
+    char last_app_id[32] = "";
+    while ((cur = strstr(cur, marker)) != NULL) {
+        char steam_id[32] = "", app_id[32] = "";
+        const char *sp = cur + strlen(marker);
+        size_t n = 0;
+        while (isdigit((unsigned char)*sp) && n + 1 < sizeof(steam_id)) steam_id[n++] = *sp++;
+        steam_id[n] = '\0';
+
+        /* The application's own id sits just after "hook" in the same object. */
+        const char *hook = NULL;
+        for (const char *q = cur; q > obj_start; q--) {
+            if (strncmp(q, "\"hook\":", 7) == 0) { hook = q; break; }
+        }
+        if (hook) {
+            /* New application object. */
+            if (!read_json_id_after(hook, cur, last_app_id, sizeof(last_app_id))) last_app_id[0] = '\0';
+        }
+        /* No "hook" since the previous match: another Steam SKU of the same game. */
+        snprintf(app_id, sizeof(app_id), "%s", last_app_id);
+        if (steam_id[0] && app_id[0]) {
+            fprintf(out, "%s %s\n", steam_id, app_id);
+            entries++;
+        }
+        obj_start = cur;
+        cur = sp;
+    }
+    fclose(out);
+    free(buf);
+    if (entries == 0) { unlink(tmp); return false; }
+    return rename(tmp, cache_path) == 0;
+}
+
+static void refresh_discord_ids_cache(const Config *cfg) {
+    static time_t last_attempt = 0;
+    char cache[PATH_MAX];
+    discord_ids_cache_path(cfg, cache, sizeof(cache));
+
+    time_t now = time(NULL);
+    struct stat st;
+    bool have = stat(cache, &st) == 0;
+    if (have && now - st.st_mtime < WINECORD_DETECTABLE_MAX_AGE) return;
+    if (last_attempt && now - last_attempt < WINECORD_DETECTABLE_RETRY) return;
+    last_attempt = now;
+
+    char raw[PATH_MAX], cmd[PATH_MAX * 2 + 128];
+    snprintf(raw, sizeof(raw), "%s/detectable.json.tmp", cfg->app_dir);
+    if (mkdir_p(cfg->app_dir, 0700) != 0) return;
+    snprintf(cmd, sizeof(cmd),
+             "/usr/bin/curl -fsS --connect-timeout 5 --max-time 40 -o '%s' '%s' 2>/dev/null",
+             raw, WINECORD_DETECTABLE_URL);
+    if (system(cmd) == 0) {
+        if (!build_discord_ids_cache(raw, cache) && have) utimes(cache, NULL); /* keep old data */
+    } else if (have) {
+        utimes(cache, NULL); /* offline: retry in a week rather than every poll */
+    }
+    unlink(raw);
+}
+
+/* Returns Discord's application id for a Steam AppID, if Discord lists the game. */
+static bool discord_app_id_for_steam(const Config *cfg, const char *steam_appid,
+                                     char *out, size_t out_len) {
+    if (!cfg || !all_digits(steam_appid) || !out || out_len == 0) return false;
+    out[0] = '\0';
+    refresh_discord_ids_cache(cfg);
+
+    char cache[PATH_MAX];
+    discord_ids_cache_path(cfg, cache, sizeof(cache));
+    FILE *f = fopen(cache, "r");
+    if (!f) return false;
+    char line[128];
+    bool found = false;
+    while (fgets(line, sizeof(line), f)) {
+        char sid[32], aid[32];
+        if (sscanf(line, "%31s %31s", sid, aid) == 2 && strcmp(sid, steam_appid) == 0 &&
+            all_digits(aid)) {
+            snprintf(out, out_len, "%s", aid);
+            found = true;
+            break;
+        }
+    }
+    fclose(f);
+    return found;
+}
+
+static int open_fallback_discord(const char *client_id) {
     char discord_path[PATH_MAX];
     int fd = connect_discord(discord_path, sizeof(discord_path));
     if (fd < 0) return -1;
 
     char json[256];
-    snprintf(json, sizeof(json), "{\"v\":1,\"client_id\":\"%s\"}", WINECORD_FALLBACK_CLIENT_ID);
+    snprintf(json, sizeof(json), "{\"v\":1,\"client_id\":\"%s\"}",
+             (client_id && *client_id) ? client_id : WINECORD_FALLBACK_CLIENT_ID);
     if (write_ipc_frame(fd, 0, json) != 0) {
         close(fd);
         return -1;
@@ -2376,7 +2515,15 @@ static void *fallback_monitor_thread(void *arg) {
             last_sent = 0;
         }
 
-        if (discord_fd < 0) discord_fd = open_fallback_discord();
+        if (discord_fd < 0) {
+            char game_client_id[32] = "";
+            if (discord_app_id_for_steam(&cfg, game.appid, game_client_id, sizeof(game_client_id))) {
+                fprintf(stdout, "Steam fallback: using Discord's own app id %s for %s\n",
+                        game_client_id, game.name);
+                fflush(stdout);
+            }
+            discord_fd = open_fallback_discord(game_client_id);
+        }
         if (discord_fd >= 0 &&
             (changed || last_sent == 0 || now - last_sent >= WINECORD_FALLBACK_REFRESH_SECONDS)) {
             if (send_fallback_activity(discord_fd, &game, started_at) == 0) {
