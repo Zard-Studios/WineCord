@@ -2196,12 +2196,15 @@ static bool find_active_steam_game(const Config *cfg, SteamActivity *out) {
 
 /* ── Discord game database ─────────────────────────────────────────────────
  * Discord publishes the games it recognises, each with its own application id and
- * the Steam AppID it was sold under. When a Steam game is in that list, presence is
- * opened with the game's own application id so Discord shows its official name
- * and icon. The ~13 MB list is reduced to a small "steamid discordid" cache. */
+ * the Steam AppID it was sold under. When the running Steam game is in that list,
+ * presence is opened with the game's own application id so Discord shows its
+ * official name and icon. Nothing is stored except one tiny line per game: the list
+ * is streamed (gzip, ~2 MB) through a small buffer, only when a game is seen for the
+ * first time, and the download stops as soon as the game is found. */
 #define WINECORD_DETECTABLE_URL "https://discord.com/api/v10/applications/detectable"
-#define WINECORD_DETECTABLE_MAX_AGE (7L * 24 * 3600)
-#define WINECORD_DETECTABLE_RETRY (3600L)
+#define WINECORD_DISCORD_HIT_TTL (90L * 24 * 3600)
+#define WINECORD_DISCORD_MISS_TTL (30L * 24 * 3600)
+#define WINECORD_DISCORD_RETRY (3600L)
 
 static void discord_ids_cache_path(const Config *cfg, char *out, size_t out_len) {
     snprintf(out, out_len, "%s/steam-discord-ids.txt", cfg->app_dir);
@@ -2213,123 +2216,146 @@ static bool all_digits(const char *s) {
     return true;
 }
 
-/* Reads "<digits>" following the first `"id": "` at or after `from` (and before `limit`). */
-static bool read_json_id_after(const char *from, const char *limit, char *out, size_t out_len) {
-    const char *key = "\"id\": \"";
-    const char *p = strstr(from, key);
-    if (!p || p >= limit) return false;
-    p += strlen(key);
-    size_t n = 0;
-    while (isdigit((unsigned char)*p) && n + 1 < out_len) out[n++] = *p++;
-    out[n] = '\0';
-    return n > 0 && *p == '"';
-}
-
-/* Builds the compact cache from Discord's detectable-applications JSON. */
-static bool build_discord_ids_cache(const char *json_path, const char *cache_path) {
-    FILE *in = fopen(json_path, "rb");
-    if (!in) return false;
-    fseek(in, 0, SEEK_END);
-    long size = ftell(in);
-    fseek(in, 0, SEEK_SET);
-    if (size <= 0 || size > 64L * 1024 * 1024) { fclose(in); return false; }
-    char *buf = malloc((size_t)size + 1);
-    if (!buf) { fclose(in); return false; }
-    size_t got = fread(buf, 1, (size_t)size, in);
-    fclose(in);
-    buf[got] = '\0';
-
-    char tmp[PATH_MAX];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", cache_path);
-    FILE *out = fopen(tmp, "w");
-    if (!out) { free(buf); return false; }
-
-    const char *marker = "\"distributor\": \"steam\", \"id\": \"";
-    size_t entries = 0;
-    const char *cur = buf;
-    const char *obj_start = buf;
-    char last_app_id[32] = "";
-    while ((cur = strstr(cur, marker)) != NULL) {
-        char steam_id[32] = "", app_id[32] = "";
-        const char *sp = cur + strlen(marker);
-        size_t n = 0;
-        while (isdigit((unsigned char)*sp) && n + 1 < sizeof(steam_id)) steam_id[n++] = *sp++;
-        steam_id[n] = '\0';
-
-        /* The application's own id sits just after "hook" in the same object. */
-        const char *hook = NULL;
-        for (const char *q = cur; q > obj_start; q--) {
-            if (strncmp(q, "\"hook\":", 7) == 0) { hook = q; break; }
-        }
-        if (hook) {
-            /* New application object. */
-            if (!read_json_id_after(hook, cur, last_app_id, sizeof(last_app_id))) last_app_id[0] = '\0';
-        }
-        /* No "hook" since the previous match: another Steam SKU of the same game. */
-        snprintf(app_id, sizeof(app_id), "%s", last_app_id);
-        if (steam_id[0] && app_id[0]) {
-            fprintf(out, "%s %s\n", steam_id, app_id);
-            entries++;
-        }
-        obj_start = cur;
-        cur = sp;
-    }
-    fclose(out);
-    free(buf);
-    if (entries == 0) { unlink(tmp); return false; }
-    return rename(tmp, cache_path) == 0;
-}
-
-static void refresh_discord_ids_cache(const Config *cfg) {
-    static time_t last_attempt = 0;
-    char cache[PATH_MAX];
-    discord_ids_cache_path(cfg, cache, sizeof(cache));
-
+/* Cache line: "<steamid> <discordid|-> <epoch>". Returns true if a fresh entry exists. */
+static bool discord_ids_cache_lookup(const Config *cfg, const char *steam_appid,
+                                     char *out, size_t out_len, bool *hit) {
+    char path[PATH_MAX];
+    discord_ids_cache_path(cfg, path, sizeof(path));
+    FILE *f = fopen(path, "r");
+    if (!f) return false;
+    char line[128];
+    bool found = false;
     time_t now = time(NULL);
-    struct stat st;
-    bool have = stat(cache, &st) == 0;
-    if (have && now - st.st_mtime < WINECORD_DETECTABLE_MAX_AGE) return;
-    if (last_attempt && now - last_attempt < WINECORD_DETECTABLE_RETRY) return;
-    last_attempt = now;
-
-    char raw[PATH_MAX], cmd[PATH_MAX * 2 + 128];
-    snprintf(raw, sizeof(raw), "%s/detectable.json.tmp", cfg->app_dir);
-    if (mkdir_p(cfg->app_dir, 0700) != 0) return;
-    snprintf(cmd, sizeof(cmd),
-             "/usr/bin/curl -fsS --connect-timeout 5 --max-time 40 -o '%s' '%s' 2>/dev/null",
-             raw, WINECORD_DETECTABLE_URL);
-    if (system(cmd) == 0) {
-        if (!build_discord_ids_cache(raw, cache) && have) utimes(cache, NULL); /* keep old data */
-    } else if (have) {
-        utimes(cache, NULL); /* offline: retry in a week rather than every poll */
+    while (fgets(line, sizeof(line), f)) {
+        char sid[32], aid[32];
+        long ts = 0;
+        if (sscanf(line, "%31s %31s %ld", sid, aid, &ts) != 3 || strcmp(sid, steam_appid) != 0) continue;
+        bool is_hit = all_digits(aid);
+        long ttl = is_hit ? WINECORD_DISCORD_HIT_TTL : WINECORD_DISCORD_MISS_TTL;
+        if (now - (time_t)ts > ttl) continue;
+        *hit = is_hit;
+        if (is_hit) snprintf(out, out_len, "%s", aid);
+        found = true;
     }
-    unlink(raw);
+    fclose(f);
+    return found;
+}
+
+static void discord_ids_cache_store(const Config *cfg, const char *steam_appid, const char *discord_id) {
+    char path[PATH_MAX], tmp[PATH_MAX];
+    discord_ids_cache_path(cfg, path, sizeof(path));
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    if (mkdir_p(cfg->app_dir, 0700) != 0) return;
+    FILE *out = fopen(tmp, "w");
+    if (!out) return;
+    time_t now = time(NULL);
+    /* Rewrite keeping the other games' entries, replacing this one. */
+    FILE *in = fopen(path, "r");
+    if (in) {
+        char line[128];
+        while (fgets(line, sizeof(line), in)) {
+            char sid[32];
+            if (sscanf(line, "%31s", sid) == 1 && strcmp(sid, steam_appid) != 0) fputs(line, out);
+        }
+        fclose(in);
+    }
+    fprintf(out, "%s %s %ld\n", steam_appid, discord_id && *discord_id ? discord_id : "-", (long)now);
+    fclose(out);
+    rename(tmp, path);
+}
+
+/* Streams Discord's list and returns the application id of the game sold on Steam
+ * under steam_appid. *completed is true if the whole answer was read (so "not found"
+ * is trustworthy). Memory use is a few KB. */
+static bool discord_stream_find_steam_game(const char *steam_appid, char *out, size_t out_len,
+                                           bool *completed) {
+    *completed = false;
+    out[0] = '\0';
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd),
+             "/usr/bin/curl -fsS --compressed --connect-timeout 5 --max-time 30 '%s' 2>/dev/null",
+             WINECORD_DETECTABLE_URL);
+    FILE *p = popen(cmd, "r");
+    if (!p) return false;
+
+    char marker[96];
+    snprintf(marker, sizeof(marker), "\"distributor\": \"steam\", \"id\": \"%s\"", steam_appid);
+    const char *hook_pat = "\"hook\":";
+    const char *id_pat = "\"id\": \"";
+    enum { BUF = 16384, KEEP = 160 };
+    char buf[BUF + 1];
+    size_t have = 0;
+    bool want_id = false;
+    char current[32] = "";
+    bool found = false;
+
+    for (;;) {
+        size_t got = fread(buf + have, 1, BUF - have, p);
+        bool eof = got == 0;
+        have += got;
+        buf[have] = '\0';
+        size_t limit = eof ? have : (have > KEEP ? have - KEEP : 0);
+
+        size_t pos = 0;
+        while (pos < limit) {
+            const char *h = want_id ? NULL : strstr(buf + pos, hook_pat);
+            const char *i = want_id ? strstr(buf + pos, id_pat) : NULL;
+            const char *m = strstr(buf + pos, marker);
+            const char *next = NULL;
+            int kind = 0;
+            if (h && (!next || h < next)) { next = h; kind = 1; }
+            if (i && (!next || i < next)) { next = i; kind = 2; }
+            if (m && (!next || m < next)) { next = m; kind = 3; }
+            if (!next || (size_t)(next - buf) >= limit) break;
+            if (kind == 1) {
+                want_id = true;
+                pos = (size_t)(next - buf) + strlen(hook_pat);
+            } else if (kind == 2) {
+                const char *d = next + strlen(id_pat);
+                size_t n = 0;
+                while (isdigit((unsigned char)*d) && n + 1 < sizeof(current)) current[n++] = *d++;
+                current[n] = '\0';
+                want_id = false;
+                pos = (size_t)(next - buf) + strlen(id_pat);
+            } else {
+                found = current[0] != '\0';
+                break;
+            }
+        }
+        if (found || eof) { *completed = eof && !found ? true : *completed; break; }
+        size_t keep_from = limit;
+        memmove(buf, buf + keep_from, have - keep_from);
+        have -= keep_from;
+    }
+    if (found) snprintf(out, out_len, "%s", current);
+    /* Stop the download early; a completed read exits curl by itself. */
+    int status = pclose(p);
+    if (!found && *completed && status != 0) *completed = false; /* curl failed midway */
+    return found;
 }
 
 /* Returns Discord's application id for a Steam AppID, if Discord lists the game. */
 static bool discord_app_id_for_steam(const Config *cfg, const char *steam_appid,
                                      char *out, size_t out_len) {
-    if (!cfg || !all_digits(steam_appid) || !out || out_len == 0) return false;
+    static time_t last_attempt = 0;
+    if (!cfg || !all_digits(steam_appid) || strlen(steam_appid) > 20 || !out || out_len == 0) return false;
     out[0] = '\0';
-    refresh_discord_ids_cache(cfg);
 
-    char cache[PATH_MAX];
-    discord_ids_cache_path(cfg, cache, sizeof(cache));
-    FILE *f = fopen(cache, "r");
-    if (!f) return false;
-    char line[128];
-    bool found = false;
-    while (fgets(line, sizeof(line), f)) {
-        char sid[32], aid[32];
-        if (sscanf(line, "%31s %31s", sid, aid) == 2 && strcmp(sid, steam_appid) == 0 &&
-            all_digits(aid)) {
-            snprintf(out, out_len, "%s", aid);
-            found = true;
-            break;
-        }
+    bool hit = false;
+    if (discord_ids_cache_lookup(cfg, steam_appid, out, out_len, &hit)) return hit;
+
+    time_t now = time(NULL);
+    if (last_attempt && now - last_attempt < WINECORD_DISCORD_RETRY) return false;
+
+    bool completed = false;
+    bool found = discord_stream_find_steam_game(steam_appid, out, out_len, &completed);
+    if (!found && !completed) last_attempt = now; /* network trouble: retry in an hour */
+    if (found) {
+        discord_ids_cache_store(cfg, steam_appid, out);
+        return true;
     }
-    fclose(f);
-    return found;
+    if (completed) discord_ids_cache_store(cfg, steam_appid, "-"); /* remember: not listed */
+    return false;
 }
 
 static int open_fallback_discord(const char *client_id) {
