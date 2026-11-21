@@ -1816,16 +1816,22 @@ static bool steam_app_icon_url(const char *steam_root, const char *appid,
     if (!dir) return false;
 
     bool found = false;
+    bool found_jpg = false;
     struct dirent *entry = NULL;
     while ((entry = readdir(dir)) != NULL) {
         char hash[41];
         if (!steam_cache_icon_hash(entry->d_name, hash, sizeof(hash))) continue;
+        /* Newer Steam clients keep per-asset folders named by a bare 40-char hash;
+         * only "<hash>.jpg" is the real icon, so prefer it over a bare hash. */
+        bool is_jpg = strlen(entry->d_name) == 44;
+        if (found && (found_jpg || !is_jpg)) continue;
 
         snprintf(out, out_len,
                  "https://cdn.cloudflare.steamstatic.com/steamcommunity/public/images/apps/%s/%s.jpg",
                  appid, hash);
         found = true;
-        break;
+        found_jpg = is_jpg;
+        if (is_jpg) break;
     }
 
     closedir(dir);
