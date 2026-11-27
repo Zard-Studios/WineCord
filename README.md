@@ -35,7 +35,7 @@ Select your language to start the setup guide / Seleziona la tua lingua per iniz
 - Lightweight native bridge for Discord IPC.
 - Homebrew installation through the Zard Studios tap.
 - Automatic setup for common macOS Wine apps and prefixes.
-- Supports CrossOver, Whisky, Wineskin, Heroic, and regular Wine prefixes.
+- Supports CrossOver, Whisky, Wineskin, Heroic, NotProton, MacRunner, and regular Wine prefixes.
 - One-command WineCord updates without upgrading unrelated Homebrew packages.
 - Clean uninstall for the macOS agent and the Wine-side helper.
 

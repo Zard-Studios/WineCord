@@ -1439,7 +1439,143 @@ static void add_steam_compat_prefixes(char paths[][PATH_MAX], int *count) {
     }
 }
 
-/* include_steam_compat adds NotProton's per-game Steam prefixes. It is only set by
+/* ── MacRunner ─────────────────────────────────────────────────────────────
+ * MacRunner (github.com/t0b1kent/macrunner-app) keeps plain Wine prefixes under
+ * ~/Library/Application Support/MacRunnerControlCenter/Bottles/<name> and runs
+ * them with the Wine bundled in MacRunner.app, which only starts with the
+ * environment listed in the app's ENGINE.json. Additive: needs MacRunner.app. */
+#define MACRUNNER_WINE_SUFFIX "/Contents/Resources/engine/wine/bin/wine"
+
+static bool is_macrunner_engine_wine(const char *wine) {
+    return path_has_component(wine, "/MacRunner.app" MACRUNNER_WINE_SUFFIX);
+}
+
+static bool is_macrunner_bottle(const char *prefix) {
+    return path_has_component(prefix, "/MacRunnerControlCenter/Bottles/");
+}
+
+static bool macrunner_wine_path(char *out, size_t out_len) {
+    char candidate[PATH_MAX];
+    snprintf(candidate, sizeof(candidate), "/Applications/MacRunner.app%s", MACRUNNER_WINE_SUFFIX);
+    if (!path_exists(candidate)) {
+        snprintf(candidate, sizeof(candidate), "%s/Applications/MacRunner.app%s", home_dir(), MACRUNNER_WINE_SUFFIX);
+        if (!path_exists(candidate)) return false;
+    }
+    snprintf(out, out_len, "%s", candidate);
+    return true;
+}
+
+static void add_macrunner_prefixes(char paths[][PATH_MAX], int *count) {
+    char wine[PATH_MAX];
+    if (!macrunner_wine_path(wine, sizeof(wine))) return;
+    char pattern[PATH_MAX];
+    snprintf(pattern, sizeof(pattern),
+             "%s/Library/Application Support/MacRunnerControlCenter/Bottles/*", home_dir());
+    add_prefix_glob(paths, count, pattern);
+}
+
+/* Replaces ${ENGINE} and ${DATA} in a manifest value. */
+static void macrunner_expand(const char *in, const char *engine, const char *data,
+                             char *out, size_t out_len) {
+    size_t n = 0;
+    while (*in && n + 1 < out_len) {
+        const char *rep = NULL;
+        size_t skip = 0;
+        if (strncmp(in, "${ENGINE}", 9) == 0) { rep = engine; skip = 9; }
+        else if (strncmp(in, "${DATA}", 7) == 0) { rep = data; skip = 7; }
+        if (rep) {
+            size_t rl = strlen(rep);
+            if (n + rl + 1 >= out_len) break;
+            memcpy(out + n, rep, rl);
+            n += rl;
+            in += skip;
+        } else {
+            out[n++] = *in++;
+        }
+    }
+    out[n] = '\0';
+}
+
+/* Reads one JSON string starting at the opening quote; returns the pointer after
+ * the closing quote, or NULL. Only the escapes a manifest of paths can contain. */
+static const char *macrunner_json_string(const char *p, char *out, size_t out_len) {
+    if (*p != '"') return NULL;
+    p++;
+    size_t n = 0;
+    while (*p && *p != '"') {
+        char c = *p++;
+        if (c == '\\') {
+            c = *p++;
+            switch (c) {
+                case 'n': c = '\n'; break;
+                case 't': c = '\t'; break;
+                case 'r': c = '\r'; break;
+                case 'b': c = '\b'; break;
+                case 'f': c = '\f'; break;
+                case 'u': { /* ASCII range only; anything else is not expected here */
+                    unsigned v = 0;
+                    for (int i = 0; i < 4 && isxdigit((unsigned char)*p); i++, p++) {
+                        v = v * 16 + (unsigned)(isdigit((unsigned char)*p) ? *p - '0' : (tolower((unsigned char)*p) - 'a' + 10));
+                    }
+                    c = v < 128 ? (char)v : '?';
+                    break;
+                }
+                default: break; /* \" \\ \/ keep the character itself */
+            }
+        }
+        if (c == '\0' || n + 1 >= out_len) return NULL;
+        out[n++] = c;
+    }
+    if (*p != '"') return NULL;
+    out[n] = '\0';
+    return p + 1;
+}
+
+/* Exports the "environment" object of the engine's ENGINE.json into this process.
+ * Returns the number of variables set (0 means the manifest could not be used). */
+static int macrunner_load_engine_env(const char *wine, const char *data_dir) {
+    char engine[PATH_MAX];
+    size_t wl = strlen(wine), sl = strlen("/wine/bin/wine");
+    if (wl <= sl || wl - sl >= sizeof(engine)) return 0;
+    memcpy(engine, wine, wl - sl);
+    engine[wl - sl] = '\0';
+
+    char manifest[PATH_MAX];
+    if (snprintf(manifest, sizeof(manifest), "%s/ENGINE.json", engine) >= (int)sizeof(manifest)) return 0;
+    FILE *f = fopen(manifest, "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (size <= 0 || size > 16 * 1024 * 1024) { fclose(f); return 0; }
+    char *buf = malloc((size_t)size + 1);
+    if (!buf || fread(buf, 1, (size_t)size, f) != (size_t)size) { free(buf); fclose(f); return 0; }
+    fclose(f);
+    buf[size] = '\0';
+
+    int set = 0;
+    const char *p = strstr(buf, "\"environment\"");
+    if (p) p = strchr(p, '{');
+    if (p) {
+        p++;
+        char key[256], raw[4096], val[8192];
+        for (;;) {
+            while (*p && *p != '"' && *p != '}') p++;
+            if (*p != '"') break;
+            p = macrunner_json_string(p, key, sizeof(key));
+            if (!p) break;
+            while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t' || *p == ':') p++;
+            p = macrunner_json_string(p, raw, sizeof(raw));
+            if (!p) break;
+            macrunner_expand(raw, engine, data_dir, val, sizeof(val));
+            if (key[0] && setenv(key, val, 1) == 0) set++;
+        }
+    }
+    free(buf);
+    return set;
+}
+
+/* include_steam_compat adds NotProton's and MacRunner's prefixes. It is only set by
  * setup/status/uninstall, so the agent's periodic polling never scans Steam libraries. */
 static int discover_wine_prefixes_ex(const Config *cfg, char paths[][PATH_MAX], int max_paths,
                                      bool include_steam_compat) {
@@ -1487,7 +1623,10 @@ static int discover_wine_prefixes_ex(const Config *cfg, char paths[][PATH_MAX], 
     snprintf(pattern, sizeof(pattern), "%s/Wine Prefixes/*", home_dir());
     add_prefix_glob(paths, &count, pattern);
 
-    if (include_steam_compat) add_steam_compat_prefixes(paths, &count);
+    if (include_steam_compat) {
+        add_steam_compat_prefixes(paths, &count);
+        add_macrunner_prefixes(paths, &count);
+    }
 
     return count;
 }
@@ -3339,6 +3478,11 @@ static bool find_wine_runner(const Config *cfg, const char *prefix,
         return true;
     }
 
+    if (is_macrunner_bottle(prefix) && (!override_wine || !*override_wine) &&
+        (!env_wine || !*env_wine) && macrunner_wine_path(out, out_len)) {
+        return true;
+    }
+
     const char *candidates[] = {
         override_wine,
         env_wine,
@@ -3678,6 +3822,53 @@ static int run_notproton_helper(const char *prefix, const char *wine,
     return 0;
 }
 
+/* Runs a helper in a MacRunner bottle with the bundled engine's own environment. */
+static int run_macrunner_helper(const char *prefix, const char *wine,
+                                const char *helper_path, const char *helper_arg, bool quiet) {
+    if (!path_exists(wine)) {
+        if (!quiet) fprintf(stderr, "MacRunner engine not found: %s\n", wine);
+        return quiet ? 0 : 1;
+    }
+
+    char data_dir[PATH_MAX];
+    snprintf(data_dir, sizeof(data_dir), "%s/Library/Application Support/WineCord/macrunner-data", home_dir());
+    mkdir_p(data_dir, 0755);
+
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "fork failed: %s\n", strerror(errno));
+        return 1;
+    }
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) { /* the engine prints a lot of diagnostics */
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            dup2(devnull, STDIN_FILENO);
+        }
+        if (macrunner_load_engine_env(wine, data_dir) == 0) _exit(126);
+        setenv("PATH", "/usr/bin:/bin:/usr/sbin:/sbin", 1);
+        setenv("WINEPREFIX", prefix, 1);
+        execl(wine, "wine", helper_path, helper_arg, (char *)NULL);
+        _exit(127);
+    }
+
+    int status = 0;
+    waitpid(pid, &status, 0);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        if (!quiet) {
+            fprintf(stderr, "MacRunner Wine command failed through bottle %s (status %d).\n", prefix, status);
+            if (WIFEXITED(status) && WEXITSTATUS(status) == 126) {
+                fprintf(stderr, "Could not read the environment from the engine's ENGINE.json.\n");
+            }
+        }
+        return 1;
+    }
+    return 0;
+}
+
 static int run_prefix_helper(const Config *cfg, const char *prefix, const char *wine_override,
                              const char *helper_path, const char *helper_arg, bool quiet,
                              char *used_wine, size_t used_wine_len) {
@@ -3702,6 +3893,9 @@ static int run_prefix_helper(const Config *cfg, const char *prefix, const char *
         return 1;
     }
     if (used_wine && used_wine_len > 0) snprintf(used_wine, used_wine_len, "%s", wine);
+    if (is_macrunner_engine_wine(wine)) {
+        return run_macrunner_helper(prefix, wine, helper_path, helper_arg, quiet);
+    }
     if (is_steam_compat_prefix(prefix) && is_notproton_runner_path(wine)) {
         return run_notproton_helper(prefix, wine, helper_path, helper_arg, quiet);
     }
@@ -3792,7 +3986,7 @@ static int install_one_prefix(Config *cfg, const char *prefix, const char *helpe
 
     remember_bottle(cfg, prefix);
     if (used_wine[0] && path_exists(used_wine) && !is_crossover_runner(used_wine) &&
-        !is_notproton_runner_path(used_wine)) {
+        !is_notproton_runner_path(used_wine) && !is_macrunner_engine_wine(used_wine)) {
         normalize_path_copy(cfg->wine_path, sizeof(cfg->wine_path), used_wine);
     }
     if (save_config(cfg) != 0) return 1;
