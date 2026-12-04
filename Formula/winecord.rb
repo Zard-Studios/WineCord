@@ -1,8 +1,8 @@
 class Winecord < Formula
   desc "Discord Rich Presence bridge for Windows games running through Wine on macOS"
   homepage "https://github.com/Zard-Studios/WineCord"
-  url "https://raw.githubusercontent.com/Zard-Studios/homebrew-tap/main/releases/winecord-0.1.25-macos-universal.tar.gz"
-  sha256 "7962dc464917f8902faafa4d665650fdad808718a328078ce4ee4becafecef40"
+  url "https://raw.githubusercontent.com/Zard-Studios/homebrew-tap/main/releases/winecord-0.1.26-macos-universal.tar.gz"
+  sha256 "da3cca3dc4bd561fb4d9b948bca596f7ef01903adc2fb5271fe74966b32404c9"
   license "MIT"
 
   def install
